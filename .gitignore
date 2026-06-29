@@ -1,0 +1,7 @@
+bin/
+obj/
+build/
+*.exe
+*.dll
+.claude/settings.local.json
+__pycache__/
