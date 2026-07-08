@@ -25,7 +25,8 @@ def main():
     code, out, od = run(True, os.path.join(ROOT, "build", "rel_check"))
     rel_dlls = sorted(f for f in os.listdir(od) if f.endswith(".dll"))
     no_interp = "Lua.dll" not in rel_dlls and "luabridge.interp.dll" not in rel_dlls
-    if not ("LOAD:off" in out and "PLAIN:hel:5-3.14" in out and code == 0 and no_interp):
+    if not ("LOAD:off" in out and "PLAIN:hel:5-3.14" in out and "PAT:a#b#c#:key" in out
+            and code == 0 and no_interp):
         ok = False
     print("  release dlls:", rel_dlls)
 

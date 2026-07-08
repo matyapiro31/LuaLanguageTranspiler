@@ -1,0 +1,8 @@
+# Shell scripts must stay LF so they run on macOS/Linux (a CR in the shebang breaks them).
+*.sh text eol=lf
+# Normalize the rest of the text sources to LF in the repo.
+*.py text eol=lf
+*.cs text eol=lf
+*.lua text eol=lf
+*.ps1 text eol=crlf
+*.csproj text eol=lf

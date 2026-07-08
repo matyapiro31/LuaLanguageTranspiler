@@ -58,7 +58,7 @@ namespace LuaBridge
                 }
                 if (i >= n) break;
                 char conv = fmt[i];
-                if ("diouxXeEfgGcsq".IndexOf(conv) < 0)
+                if ("diouxXeEfgGaAcsq".IndexOf(conv) < 0)
                     throw Err("invalid option '%" + conv + "' to 'format'");
                 if (ai >= args.Length)
                     throw Err("bad argument #" + ai + " to 'format' (no value)");
@@ -107,6 +107,10 @@ namespace LuaBridge
                     case 'G':
                         sb.Append(PadNum(FmtG(NumArg(arg), prec < 0 ? 6 : (prec == 0 ? 1 : prec), conv == 'G', alt), width, left, zero, plus, space));
                         continue;
+                    case 'a':
+                    case 'A':
+                        sb.Append(PadNum(FmtHexFloat(NumArg(arg), prec, conv == 'A'), width, left, zero, plus, space));
+                        continue;
                     default:
                         // unknown: emit verbatim
                         sb.Append('%'); sb.Append(conv);
@@ -119,22 +123,36 @@ namespace LuaBridge
 
         static Exception Err(string m) => new InvalidOperationException(m);
 
-        static bool NeedsInterp(string fmt)
+        static bool NeedsInterp(string fmt) => false;   // %q and %a/%A are pure C# now
+
+        // string.format %a/%A — hexadecimal floating point, interpreter-free.
+        static string FmtHexFloat(double d, int prec, bool upper)
         {
-            for (int i = 0; i < fmt.Length - 1; i++)
+            if (double.IsNaN(d)) return upper ? "NAN" : "nan";
+            if (double.IsInfinity(d)) return (d < 0 ? "-" : "") + (upper ? "INF" : "inf");
+            long bits = BitConverter.DoubleToInt64Bits(d);
+            bool neg = bits < 0;
+            int rawExp = (int)((bits >> 52) & 0x7FF);
+            long mant = bits & 0xFFFFFFFFFFFFFL;
+            string lead; int exp;
+            if (rawExp == 0)
             {
-                if (fmt[i] != '%') continue;
-                int j = i + 1;
-                while (j < fmt.Length && "-+ 0#.0123456789".IndexOf(fmt[j]) >= 0) j++;
-                if (j < fmt.Length)
-                {
-                    char cv = fmt[j];
-                    if (cv == 'a' || cv == 'A') return true;   // hex-float: defer to interpreter
-                    if (cv == '%') { i = j; continue; }
-                }
-                i = j;
+                if (mant == 0) { lead = "0"; exp = 0; }
+                else { lead = "0"; exp = -1022; }          // subnormal
             }
-            return false;
+            else { lead = "1"; exp = rawExp - 1023; }      // normal
+
+            string hexd = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+            var frac = new StringBuilder(13);
+            for (int k = 0; k < 13; k++) frac.Append(hexd[(int)((mant >> (48 - k * 4)) & 0xF)]);
+            string fs = frac.ToString();
+            if (prec < 0) fs = fs.TrimEnd('0');            // shortest exact form
+            else if (prec < fs.Length) fs = fs.Substring(0, prec);
+            else fs = fs.PadRight(prec, '0');
+
+            string core = (upper ? "0X" : "0x") + lead + (fs.Length > 0 ? "." + fs : "")
+                        + (upper ? "P" : "p") + (exp >= 0 ? "+" : "-") + Math.Abs(exp);
+            return (neg ? "-" : "") + core;
         }
 
         // string.format %q — produce a value loadable back by Lua (pure C#)
@@ -156,8 +174,6 @@ namespace LuaBridge
             {
                 char c = s[k];
                 if (c == '"' || c == '\\' || c == '\n') { sb.Append('\\'); sb.Append(c); }
-                else if (c == '\r') sb.Append("\\r");
-                else if (c == '\0') sb.Append("\\0");
                 else if (c < 32 || c == 127)
                 {
                     // \ddd, padded to 3 digits if a digit follows (avoids ambiguity)

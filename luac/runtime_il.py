@@ -21,9 +21,12 @@ RUNTIME_IL = r"""
 .class public auto ansi beforefieldinit Lua.Table
        extends [System.Runtime]System.Object
 {
-  // Hash part: object -> object. `keys` records insertion order for pairs().
+  // Hash part: object -> object. `keys` records insertion order for pairs();
+  // `keyIndex` maps a key to its slot in `keys` so next() is O(1), not O(n)
+  // (a linear IndexOf made a full pairs() traversal O(n^2)).
   .field public class [System.Collections]System.Collections.Generic.Dictionary`2<object,object> hash
   .field public class [System.Collections]System.Collections.Generic.List`1<object> keys
+  .field public class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32> keyIndex
   .field public class Lua.Table meta
 
   .method public hidebysig specialname rtspecialname instance void .ctor() cil managed
@@ -37,6 +40,9 @@ RUNTIME_IL = r"""
     ldarg.0
     newobj instance void class [System.Collections]System.Collections.Generic.List`1<object>::.ctor()
     stfld class [System.Collections]System.Collections.Generic.List`1<object> Lua.Table::keys
+    ldarg.0
+    newobj instance void class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32>::.ctor()
+    stfld class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32> Lua.Table::keyIndex
     ret
   }
 
@@ -94,11 +100,19 @@ RUNTIME_IL = r"""
     pop
     ret
   store:
+    // record first-seen keys in `keys` + `keyIndex` (guarding against a key that
+    // was set to nil then re-added, which must not create a duplicate slot).
     ldarg.0
-    ldfld class [System.Collections]System.Collections.Generic.Dictionary`2<object,object> Lua.Table::hash
+    ldfld class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32> Lua.Table::keyIndex
     ldloc.0
-    callvirt instance bool class [System.Collections]System.Collections.Generic.Dictionary`2<object,object>::ContainsKey(!0)
+    callvirt instance bool class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32>::ContainsKey(!0)
     brtrue.s skipKey
+    ldarg.0
+    ldfld class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32> Lua.Table::keyIndex
+    ldloc.0
+    ldarg.0 ldfld class [System.Collections]System.Collections.Generic.List`1<object> Lua.Table::keys
+    callvirt instance int32 class [System.Collections]System.Collections.Generic.List`1<object>::get_Count()
+    callvirt instance void class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32>::set_Item(!0, !1)
     ldarg.0
     ldfld class [System.Collections]System.Collections.Generic.List`1<object> Lua.Table::keys
     ldloc.0
@@ -125,9 +139,14 @@ RUNTIME_IL = r"""
     ldc.i4.0 stloc.1          // start at index 0
     br.s loop
   haveKey:
-    ldloc.0 ldarg.1
-    callvirt instance int32 class [System.Collections]System.Collections.Generic.List`1<object>::IndexOf(!0)
-    ldc.i4.1 add stloc.1      // start after found key
+    // O(1) position lookup; fall back to IndexOf only for an unknown key
+    ldarg.0 ldfld class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32> Lua.Table::keyIndex
+    ldarg.1 ldloca.s 1
+    callvirt instance bool class [System.Collections]System.Collections.Generic.Dictionary`2<object,int32>::TryGetValue(!0, !1&)
+    brtrue.s foundIdx
+    ldloc.0 ldarg.1 callvirt instance int32 class [System.Collections]System.Collections.Generic.List`1<object>::IndexOf(!0) stloc.1
+  foundIdx:
+    ldloc.1 ldc.i4.1 add stloc.1      // start after found key
   loop:
     ldloc.1 ldloc.2 bge.s nomore
     ldloc.0 ldloc.1 callvirt instance !0 class [System.Collections]System.Collections.Generic.List`1<object>::get_Item(int32) stloc.3
@@ -221,6 +240,8 @@ RUNTIME_IL = r"""
 {
   .field public class Lua.Func fn
   .field public object[] ups
+  .field public bool builtin       // true for C-side builtins (can't string.dump)
+  .field public object[] upnames   // upvalue names (for debug.getupvalue), or null
   .method public hidebysig specialname rtspecialname instance void .ctor(class Lua.Func f, object[] u) cil managed
   {
     .maxstack 8
@@ -281,6 +302,8 @@ RUNTIME_IL = r"""
     ldstr "moduleinfo" ldftn object[] Lua.RT::B_moduleinfo(object[], object[]) call void Lua.RT::Reg(string, native int)
     ldstr "load"      ldftn object[] Lua.RT::B_load(object[], object[])     call void Lua.RT::Reg(string, native int)
     ldstr "loadstring" ldftn object[] Lua.RT::B_load(object[], object[])    call void Lua.RT::Reg(string, native int)
+    ldstr "dofile"    ldftn object[] Lua.RT::B_dofile(object[], object[])   call void Lua.RT::Reg(string, native int)
+    ldstr "loadfile"  ldftn object[] Lua.RT::B_loadfile(object[], object[]) call void Lua.RT::Reg(string, native int)
     call void Lua.RT::InitLibs()
     // wire the load() bridge: hand the host dispatcher + global table to the C# engine
     ldsfld class Lua.Table Lua.RT::G
@@ -293,14 +316,40 @@ RUNTIME_IL = r"""
     // _G self-reference and _VERSION
     ldsfld class Lua.Table Lua.RT::G ldstr "_G" ldsfld class Lua.Table Lua.RT::G callvirt instance void Lua.Table::Set(object, object)
     ldsfld class Lua.Table Lua.RT::G ldstr "_VERSION" ldstr "Lua 5.4" callvirt instance void Lua.Table::Set(object, object)
+    // arg = command-line arguments table (arg[0]=exe, arg[1..n]=passed args)
+    call void Lua.RT::SetupArg()
+    // _noposix: this host is not POSIX (Windows / transpiler) -> test suites that
+    // gate shell/signal-specific cases on `not _noposix` skip them honestly.
+    ldsfld class Lua.Table Lua.RT::G ldstr "_noposix" ldc.i4.1 box [System.Runtime]System.Boolean callvirt instance void Lua.Table::Set(object, object)
     ret
   }
+
+  // Build the global `arg` table from the real process command line.
+  .method public hidebysig static void SetupArg() cil managed
+  { .maxstack 8
+    .locals init (class Lua.Table t, string[] av, int32 i, int32 n)
+    newobj instance void Lua.Table::.ctor() stloc.0
+    call string[] [System.Runtime]System.Environment::GetCommandLineArgs() stloc.1
+    ldloc.1 ldlen conv.i4 stloc.3
+    ldc.i4.0 stloc.2
+  loop:
+    ldloc.2 ldloc.3 bge.s done
+    ldloc.0
+    ldloc.2 conv.r8 box [System.Runtime]System.Double
+    ldloc.1 ldloc.2 ldelem.ref
+    callvirt instance void Lua.Table::Set(object, object)
+    ldloc.2 ldc.i4.1 add stloc.2 br.s loop
+  done:
+    ldsfld class Lua.Table Lua.RT::G ldstr "arg" ldloc.0 callvirt instance void Lua.Table::Set(object, object)
+    ret }
 
   .method public hidebysig static void InitLibs() cil managed
   {
     .maxstack 8
     .locals init (class Lua.Table m, class Lua.Table s, class Lua.Table t, class Lua.Table io,
-                  class Lua.Table os, class Lua.Table dbg, class Lua.Table bit, class Lua.Table co)
+                  class Lua.Table os, class Lua.Table dbg, class Lua.Table bit, class Lua.Table co,
+                  class Lua.Table fm, class Lua.Table umeta, class Lua.Table u8,
+                  class Lua.Table pkg, class Lua.Table pload)
     // ---- math ----
     ldstr "math" call class Lua.Table Lua.RT::NewLib(string) stloc.0
     ldloc.0 ldstr "floor"  ldftn object[] Lua.RT::M_floor(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
@@ -345,6 +394,7 @@ RUNTIME_IL = r"""
     ldloc.1 ldstr "lower"  ldftn object[] Lua.RT::S_lower(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.1 ldstr "rep"    ldftn object[] Lua.RT::S_rep(object[], object[])    call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.1 ldstr "format" ldftn object[] Lua.RT::Sx_format(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.1 ldstr "dump"   ldftn object[] Lua.RT::B_dump(object[], object[])    call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.1 ldstr "byte"   ldftn object[] Lua.RT::S_byte(object[], object[])   call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.1 ldstr "char"   ldftn object[] Lua.RT::S_char(object[], object[])   call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.1 ldstr "reverse" ldftn object[] Lua.RT::S_reverse(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
@@ -362,8 +412,34 @@ RUNTIME_IL = r"""
     ldloc.2 ldstr "sort"   ldftn object[] Lua.RT::T_sort(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
     // ---- io ----
     ldstr "io" call class Lua.Table Lua.RT::NewLib(string) stloc.3
+    ldloc.3 ldstr "open"   ldftn object[] Lua.RT::IO_open(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.3 ldstr "write"  ldftn object[] Lua.RT::IO_write(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
-    ldloc.3 ldstr "read"   ldftn object[] Lua.RT::Nop(object[], object[])      call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "read"   ldftn object[] Lua.RT::IO_read(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "close"  ldftn object[] Lua.RT::IO_close(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "output" ldftn object[] Lua.RT::IO_output(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "input"  ldftn object[] Lua.RT::IO_input(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "lines"  ldftn object[] Lua.RT::IO_lines(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "type"   ldftn object[] Lua.RT::IO_type(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "flush"  ldftn object[] Lua.RT::IO_flush(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "tmpfile" ldftn object[] Lua.RT::IO_tmpfile(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.3 ldstr "popen"  ldftn object[] Lua.RT::IO_popen(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    // io.stdout / io.stdin / io.stderr handles (LuaFile values from the bridge)
+    ldloc.3 ldstr "stdout" call object [luabridge]LuaBridge.Engine::IoStdout() callvirt instance void Lua.Table::Set(object, object)
+    ldloc.3 ldstr "stdin"  call object [luabridge]LuaBridge.Engine::IoStdin()  callvirt instance void Lua.Table::Set(object, object)
+    ldloc.3 ldstr "stderr" call object [luabridge]LuaBridge.Engine::IoStderr() callvirt instance void Lua.Table::Set(object, object)
+    // ---- file-handle methods table (reached via TypeMeta["userdata"].__index) ----
+    newobj instance void Lua.Table::.ctor() stloc.s 8
+    ldloc.s 8 ldstr "write" ldftn object[] Lua.RT::F_write(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 8 ldstr "read"  ldftn object[] Lua.RT::F_read(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 8 ldstr "close" ldftn object[] Lua.RT::F_close(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 8 ldstr "lines" ldftn object[] Lua.RT::F_lines(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 8 ldstr "flush" ldftn object[] Lua.RT::F_flush(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 8 ldstr "seek"  ldftn object[] Lua.RT::F_seek(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 8 ldstr "setvbuf" ldftn object[] Lua.RT::F_setvbuf(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    // userdata type metatable { __index = file-methods }
+    newobj instance void Lua.Table::.ctor() stloc.s 9
+    ldloc.s 9 ldstr "__index" ldloc.s 8 callvirt instance void Lua.Table::Set(object, object)
+    ldsfld class Lua.Table Lua.RT::TypeMeta ldstr "userdata" ldloc.s 9 callvirt instance void Lua.Table::Set(object, object)
     // ---- os ----
     ldstr "os" call class Lua.Table Lua.RT::NewLib(string) stloc.s 4
     ldloc.s 4 ldstr "time"   ldftn object[] Lua.RT::OS_time(object[], object[])   call void Lua.RT::RegT(class Lua.Table, string, native int)
@@ -371,7 +447,20 @@ RUNTIME_IL = r"""
     ldloc.s 4 ldstr "date"   ldftn object[] Lua.RT::OS_date(object[], object[])   call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 4 ldstr "getenv" ldftn object[] Lua.RT::OS_getenv(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 4 ldstr "exit"   ldftn object[] Lua.RT::OS_exit(object[], object[])   call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 4 ldstr "execute" ldftn object[] Lua.RT::OS_execute(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 4 ldstr "difftime" ldftn object[] Lua.RT::OS_difftime(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 4 ldstr "tmpname" ldftn object[] Lua.RT::OS_tmpname(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 4 ldstr "remove"  ldftn object[] Lua.RT::OS_remove(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 4 ldstr "rename"  ldftn object[] Lua.RT::OS_rename(object[], object[])  call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 4 ldstr "setlocale" ldftn object[] Lua.RT::OS_setlocale(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    // ---- utf8 ----
+    ldstr "utf8" call class Lua.Table Lua.RT::NewLib(string) stloc.s 10
+    ldloc.s 10 ldstr "char"      ldftn object[] Lua.RT::U_char(object[], object[])      call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 10 ldstr "codepoint" ldftn object[] Lua.RT::U_codepoint(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 10 ldstr "len"       ldftn object[] Lua.RT::U_len(object[], object[])       call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 10 ldstr "offset"    ldftn object[] Lua.RT::U_offset(object[], object[])    call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 10 ldstr "codes"     ldftn object[] Lua.RT::U_codes(object[], object[])     call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 10 ldstr "charpattern" call string [luabridge]LuaBridge.Engine::Utf8CharpatternGet() callvirt instance void Lua.Table::Set(object, object)
     // ---- bit32 ----
     ldstr "bit32" call class Lua.Table Lua.RT::NewLib(string) stloc.s 6
     ldloc.s 6 ldstr "band"    ldftn object[] Lua.RT::BT_band(object[], object[])    call void Lua.RT::RegT(class Lua.Table, string, native int)
@@ -399,11 +488,35 @@ RUNTIME_IL = r"""
     ldstr "debug" call class Lua.Table Lua.RT::NewLib(string) stloc.s 5
     ldloc.s 5 ldstr "traceback" ldftn object[] Lua.RT::D_traceback(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 5 ldstr "getinfo"   ldftn object[] Lua.RT::D_getinfo(object[], object[])   call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 5 ldstr "getupvalue" ldftn object[] Lua.RT::D_getupvalue(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 5 ldstr "setupvalue" ldftn object[] Lua.RT::D_setupvalue(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 5 ldstr "sethook"   ldftn object[] Lua.RT::Nop(object[], object[])         call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 5 ldstr "gethook"   ldftn object[] Lua.RT::Nop(object[], object[])         call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 5 ldstr "getlocal"  ldftn object[] Lua.RT::Nop(object[], object[])         call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 5 ldstr "setmetatable" ldftn object[] Lua.RT::D_setmetatable(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
     ldloc.s 5 ldstr "getmetatable" ldftn object[] Lua.RT::D_getmetatable(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    // ---- package ----
+    ldstr "package" call class Lua.Table Lua.RT::NewLib(string) stloc.s 11
+    ldloc.s 11 ldstr "path"  ldstr "?.lua;?/init.lua" callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 11 ldstr "cpath" ldstr "?.dll" callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 11 ldstr "config" call string [luabridge]LuaBridge.Engine::PkgConfig() callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 11 ldstr "preload" newobj instance void Lua.Table::.ctor() callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 11 ldstr "searchpath" ldftn object[] Lua.RT::PKG_searchpath(object[], object[]) call void Lua.RT::RegT(class Lua.Table, string, native int)
+    ldloc.s 11 ldstr "loadlib"    ldftn object[] Lua.RT::PKG_loadlib(object[], object[])    call void Lua.RT::RegT(class Lua.Table, string, native int)
+    // package.loaded, prepopulated with the standard libraries
+    newobj instance void Lua.Table::.ctor() stloc.s 12
+    ldloc.s 12 ldstr "math"      ldloc.0    callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "string"    ldloc.1    callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "table"     ldloc.2    callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "io"        ldloc.3    callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "os"        ldloc.s 4  callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "debug"     ldloc.s 5  callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "bit32"     ldloc.s 6  callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "coroutine" ldloc.s 7  callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "utf8"      ldloc.s 10 callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "package"   ldloc.s 11 callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 12 ldstr "_G" ldsfld class Lua.Table Lua.RT::G callvirt instance void Lua.Table::Set(object, object)
+    ldloc.s 11 ldstr "loaded" ldloc.s 12 callvirt instance void Lua.Table::Set(object, object)
     ret
   }
 
@@ -414,6 +527,7 @@ RUNTIME_IL = r"""
     ldnull ldarg.0 newobj instance void Lua.Func::.ctor(object, native int)
     ldsfld object[] Lua.RT::EMPTY
     newobj instance void Lua.Closure::.ctor(class Lua.Func, object[])
+    dup ldc.i4.1 stfld bool Lua.Closure::builtin
     ret
   }
 
@@ -447,6 +561,7 @@ RUNTIME_IL = r"""
     newobj instance void Lua.Func::.ctor(object, native int)
     ldsfld object[] Lua.RT::EMPTY
     newobj instance void Lua.Closure::.ctor(class Lua.Func, object[])
+    dup ldc.i4.1 stfld bool Lua.Closure::builtin
     callvirt instance void Lua.Table::Set(object, object)
     ret
   }
@@ -485,6 +600,19 @@ RUNTIME_IL = r"""
   }
 
   // ---- coerce to number (double); strings parsed, else throw ----
+  // numeric-for control value: a number, or a numeric string (coerced). A
+  // non-numeric value raises "'for' <what> must be a number".
+  // `what` is "initial value" / "limit" / "step".
+  .method public hidebysig static float64 ForNum(object v, string what) cil managed
+  { .maxstack 8
+    .locals init (float64 d)
+    ldarg.0 ldloca.s 0 call bool Lua.RT::TryNum(object, float64&) brfalse.s bad
+    ldloc.0 ret
+  bad:
+    ldstr "'for' " ldarg.1 ldstr " must be a number"
+    call string [System.Runtime]System.String::Concat(string, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw }
+
   .method public hidebysig static float64 ToNum(object v) cil managed
   {
     .maxstack 8
@@ -547,65 +675,78 @@ RUNTIME_IL = r"""
     ldc.i4.0 ret }
 
   // binary metamethod dispatch; throws err if neither operand defines it
-  .method public hidebysig static object MetaBin(object a, object b, string ev, string err) cil managed
+  // a op b via metamethod `ev`; on failure raise a Lua-style arithmetic error
+  // naming the offending (non-number) operand and its source description.
+  //   verb: "perform arithmetic on" | "concatenate" ...
+  //   da/db: operand descriptions ("global 'x'") or null.
+  .method public hidebysig static object MetaBin(object a, object b, string ev, string verb, string da, string db) cil managed
   { .maxstack 8
-    .locals init (object h)
+    .locals init (object h, float64 tmp)
     ldarg.0 ldarg.2 call object Lua.RT::GetMeta(object, string) stloc.0
     ldloc.0 brtrue.s have
     ldarg.1 ldarg.2 call object Lua.RT::GetMeta(object, string) stloc.0
     ldloc.0 brtrue.s have
-    ldarg.3 newobj instance void Lua.LuaError::.ctor(object) throw
+    // no metamethod: the bad operand is the one that isn't a number
+    ldarg.0 ldloca.s 1 call bool Lua.RT::TryNum(object, float64&) brfalse.s badA
+    // a is a number -> b is bad
+    ldstr "attempt to " ldarg.3 ldstr " a " call string [System.Runtime]System.String::Concat(string, string, string)
+    ldarg.1 ldstr " value" ldarg.s 5 call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
+  badA:
+    ldstr "attempt to " ldarg.3 ldstr " a " call string [System.Runtime]System.String::Concat(string, string, string)
+    ldarg.0 ldstr " value" ldarg.s 4 call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
   have:
     ldloc.0 ldarg.0 ldarg.1 call object[] Lua.RT::Pair(object, object)
     call object[] Lua.RT::Call(object, object[]) call object Lua.RT::First(object[]) ret }
 
-  .method public hidebysig static object Add(object a, object b) cil managed
+  .method public hidebysig static object Add(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     .locals init (float64 x, float64 y)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldarg.1 ldloca.s y call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldloc.0 ldloc.1 add box [System.Runtime]System.Double ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__add" ldstr "attempt to perform arithmetic on a non-number value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldstr "__add" ldstr "perform arithmetic on" ldarg.2 ldarg.3 call object Lua.RT::MetaBin(object, object, string, string, string, string) ret }
 
-  .method public hidebysig static object Sub(object a, object b) cil managed
+  .method public hidebysig static object Sub(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     .locals init (float64 x, float64 y)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldarg.1 ldloca.s y call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldloc.0 ldloc.1 sub box [System.Runtime]System.Double ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__sub" ldstr "attempt to perform arithmetic on a non-number value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldstr "__sub" ldstr "perform arithmetic on" ldarg.2 ldarg.3 call object Lua.RT::MetaBin(object, object, string, string, string, string) ret }
 
-  .method public hidebysig static object Mul(object a, object b) cil managed
+  .method public hidebysig static object Mul(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     .locals init (float64 x, float64 y)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldarg.1 ldloca.s y call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldloc.0 ldloc.1 mul box [System.Runtime]System.Double ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__mul" ldstr "attempt to perform arithmetic on a non-number value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldstr "__mul" ldstr "perform arithmetic on" ldarg.2 ldarg.3 call object Lua.RT::MetaBin(object, object, string, string, string, string) ret }
 
-  .method public hidebysig static object Div(object a, object b) cil managed
+  .method public hidebysig static object Div(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     .locals init (float64 x, float64 y)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldarg.1 ldloca.s y call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldloc.0 ldloc.1 div box [System.Runtime]System.Double ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__div" ldstr "attempt to perform arithmetic on a non-number value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldstr "__div" ldstr "perform arithmetic on" ldarg.2 ldarg.3 call object Lua.RT::MetaBin(object, object, string, string, string, string) ret }
 
-  .method public hidebysig static object IDiv(object a, object b) cil managed
+  .method public hidebysig static object IDiv(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     .locals init (float64 x, float64 y)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldarg.1 ldloca.s y call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldloc.0 ldloc.1 div call float64 [System.Runtime]System.Math::Floor(float64) box [System.Runtime]System.Double ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__idiv" ldstr "attempt to perform arithmetic on a non-number value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldstr "__idiv" ldstr "perform arithmetic on" ldarg.2 ldarg.3 call object Lua.RT::MetaBin(object, object, string, string, string, string) ret }
 
   // Lua modulo: a - floor(a/b)*b
-  .method public hidebysig static object Mod(object a, object b) cil managed
+  .method public hidebysig static object Mod(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     .locals init (float64 x, float64 y)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
@@ -614,18 +755,18 @@ RUNTIME_IL = r"""
     ldloc.0 ldloc.1 div call float64 [System.Runtime]System.Math::Floor(float64) ldloc.1 mul
     sub box [System.Runtime]System.Double ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__mod" ldstr "attempt to perform arithmetic on a non-number value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldstr "__mod" ldstr "perform arithmetic on" ldarg.2 ldarg.3 call object Lua.RT::MetaBin(object, object, string, string, string, string) ret }
 
-  .method public hidebysig static object Pow(object a, object b) cil managed
+  .method public hidebysig static object Pow(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     .locals init (float64 x, float64 y)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldarg.1 ldloca.s y call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
     ldloc.0 ldloc.1 call float64 [System.Runtime]System.Math::Pow(float64, float64) box [System.Runtime]System.Double ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__pow" ldstr "attempt to perform arithmetic on a non-number value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldstr "__pow" ldstr "perform arithmetic on" ldarg.2 ldarg.3 call object Lua.RT::MetaBin(object, object, string, string, string, string) ret }
 
-  .method public hidebysig static object Neg(object a) cil managed
+  .method public hidebysig static object Neg(object a, string desc) cil managed
   { .maxstack 8
     .locals init (float64 x, object h)
     ldarg.0 ldloca.s x call bool Lua.RT::TryNum(object, float64&) brfalse.s meta
@@ -633,7 +774,8 @@ RUNTIME_IL = r"""
   meta:
     ldarg.0 ldstr "__unm" call object Lua.RT::GetMeta(object, string) stloc.1
     ldloc.1 brtrue.s have
-    ldstr "attempt to perform arithmetic on a non-number value" newobj instance void Lua.LuaError::.ctor(object) throw
+    ldstr "attempt to perform arithmetic on a " ldarg.0 ldstr " value" ldarg.1 call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
   have:
     ldloc.1 ldarg.0 ldarg.0 call object[] Lua.RT::Pair(object, object) call object[] Lua.RT::Call(object, object[]) call object Lua.RT::First(object[]) ret }
 
@@ -644,7 +786,7 @@ RUNTIME_IL = r"""
     box [System.Runtime]System.Boolean ret }
 
   // ---- length: string length or table border ----
-  .method public hidebysig static object Len(object a) cil managed
+  .method public hidebysig static object Len(object a, string desc) cil managed
   { .maxstack 8
     .locals init (class Lua.Table t, int32 n)
     ldarg.0
@@ -658,22 +800,13 @@ RUNTIME_IL = r"""
     stloc.0
     ldloc.0
     brtrue.s istab
-    ldstr "attempt to get length of a non-table value"
+    ldstr "attempt to get length of a " ldarg.0 ldstr " value" ldarg.1 call string Lua.RT::ErrMsg(string, object, string, string)
     newobj instance void Lua.LuaError::.ctor(object)
     throw
   istab:
     ldarg.0 ldstr "__len" call object Lua.RT::GetMeta(object, string) dup brtrue.s lenMeta
     pop
-    ldc.i4.0 stloc.1
-  loop:
-    ldloc.0
-    ldloc.1 ldc.i4.1 add conv.r8 box [System.Runtime]System.Double
-    callvirt instance object Lua.Table::Get(object)
-    brfalse.s done
-    ldloc.1 ldc.i4.1 add stloc.1
-    br.s loop
-  done:
-    ldloc.1 conv.r8 box [System.Runtime]System.Double ret
+    ldloc.0 call int32 Lua.RT::Len2(class Lua.Table) conv.r8 box [System.Runtime]System.Double ret
   lenMeta:
     ldarg.0 call object[] Lua.RT::One(object) call object[] Lua.RT::Call(object, object[]) call object Lua.RT::First(object[]) ret }
 
@@ -773,6 +906,31 @@ RUNTIME_IL = r"""
   no: ldc.i4.0 ret
   yes: ldc.i4.1 ret }
 
+  // Lua-style comparison error: "attempt to compare two T values" (same type) or
+  // "attempt to compare T1 with T2" (different types).
+  .method public hidebysig static string CmpErr(object a, object b) cil managed
+  { .maxstack 8
+    .locals init (string ta, string tb)
+    ldarg.0 call string Lua.RT::TypeName(object) stloc.0
+    ldarg.1 call string Lua.RT::TypeName(object) stloc.1
+    ldloc.0 ldloc.1 call bool [System.Runtime]System.String::op_Equality(string, string) brfalse.s diff
+    ldstr "attempt to compare two " ldloc.0 ldstr " values" call string [System.Runtime]System.String::Concat(string, string, string) ret
+  diff:
+    ldstr "attempt to compare " ldloc.0 ldstr " with " ldloc.1 call string [System.Runtime]System.String::Concat(string, string, string, string) ret }
+
+  // comparison metamethod ev (__lt/__le); if none, raise CmpErr
+  .method public hidebysig static object MetaCmp(object a, object b, string ev) cil managed
+  { .maxstack 8
+    .locals init (object h)
+    ldarg.0 ldarg.2 call object Lua.RT::GetMeta(object, string) stloc.0
+    ldloc.0 brtrue.s have
+    ldarg.1 ldarg.2 call object Lua.RT::GetMeta(object, string) stloc.0
+    ldloc.0 brtrue.s have
+    ldarg.0 ldarg.1 call string Lua.RT::CmpErr(object, object) newobj instance void Lua.LuaError::.ctor(object) throw
+  have:
+    ldloc.0 ldarg.0 ldarg.1 call object[] Lua.RT::Pair(object, object)
+    call object[] Lua.RT::Call(object, object[]) call object Lua.RT::First(object[]) ret }
+
   .method public hidebysig static object Lt(object a, object b) cil managed
   { .maxstack 8
     ldarg.0 ldarg.1 call bool Lua.RT::NumNaN(object, object) brtrue.s nan
@@ -781,7 +939,7 @@ RUNTIME_IL = r"""
   nan:
     ldc.i4.0 box [System.Runtime]System.Boolean ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__lt" ldstr "attempt to compare two incompatible values" call object Lua.RT::MetaBin(object, object, string, string)
+    ldarg.0 ldarg.1 ldstr "__lt" call object Lua.RT::MetaCmp(object, object, string)
     call bool Lua.RT::Truthy(object) box [System.Runtime]System.Boolean ret }
 
   .method public hidebysig static object Le(object a, object b) cil managed
@@ -798,7 +956,7 @@ RUNTIME_IL = r"""
     // fallback (Lua 5.3): a <= b  ==  not (b < a)
     ldarg.0 ldstr "__lt" call object Lua.RT::GetMeta(object, string) brtrue.s useLtFb
     ldarg.1 ldstr "__lt" call object Lua.RT::GetMeta(object, string) brtrue.s useLtFb
-    ldstr "attempt to compare two incompatible values" newobj instance void Lua.LuaError::.ctor(object) throw
+    ldarg.0 ldarg.1 call string Lua.RT::CmpErr(object, object) newobj instance void Lua.LuaError::.ctor(object) throw
   useLe:
     ldloc.0 ldarg.0 ldarg.1 call object[] Lua.RT::Pair(object, object) call object[] Lua.RT::Call(object, object[]) call object Lua.RT::First(object[])
     call bool Lua.RT::Truthy(object) box [System.Runtime]System.Boolean ret
@@ -825,7 +983,7 @@ RUNTIME_IL = r"""
     ldc.i4.0 ret
   yes: ldc.i4.1 ret }
 
-  .method public hidebysig static object Concat(object a, object b) cil managed
+  .method public hidebysig static object Concat(object a, object b, string descA, string descB) cil managed
   { .maxstack 8
     ldarg.0 call bool Lua.RT::Concatable(object) brfalse.s meta
     ldarg.1 call bool Lua.RT::Concatable(object) brfalse.s meta
@@ -834,7 +992,26 @@ RUNTIME_IL = r"""
     call string [System.Runtime]System.String::Concat(string, string)
     ret
   meta:
-    ldarg.0 ldarg.1 ldstr "__concat" ldstr "attempt to concatenate a non-string value" call object Lua.RT::MetaBin(object, object, string, string) ret }
+    ldarg.0 ldarg.1 ldarg.2 ldarg.3 call object Lua.RT::MetaConcat(object, object, string, string) ret }
+
+  // __concat metamethod, else a Lua-style "attempt to concatenate a TYPE value
+  // (desc)" naming the operand that isn't a string/number.
+  .method public hidebysig static object MetaConcat(object a, object b, string da, string db) cil managed
+  { .maxstack 8
+    .locals init (object h)
+    ldarg.0 ldstr "__concat" call object Lua.RT::GetMeta(object, string) stloc.0
+    ldloc.0 brtrue.s have
+    ldarg.1 ldstr "__concat" call object Lua.RT::GetMeta(object, string) stloc.0
+    ldloc.0 brtrue.s have
+    ldarg.0 call bool Lua.RT::Concatable(object) brfalse.s badA
+    ldstr "attempt to concatenate a " ldarg.1 ldstr " value" ldarg.3 call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
+  badA:
+    ldstr "attempt to concatenate a " ldarg.0 ldstr " value" ldarg.2 call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
+  have:
+    ldloc.0 ldarg.0 ldarg.1 call object[] Lua.RT::Pair(object, object)
+    call object[] Lua.RT::Call(object, object[]) call object Lua.RT::First(object[]) ret }
 
   // ---- string conversion (Lua tostring semantics) ----
   .method public hidebysig static string ToStr(object v) cil managed
@@ -1061,6 +1238,72 @@ RUNTIME_IL = r"""
     ldloc.0 call object[] Lua.RT::One(object) ret }
 
   // ---- function call: obj must be Lua.Closure (or have __call) ----
+  // build "<pre><TypeName(v)><post>" and append " (hint)" when hint is non-null.
+  // Gives Lua-style messages like: attempt to call a nil value (global 'x')
+  .method public hidebysig static string ErrMsg(string pre, object v, string post, string hint) cil managed
+  { .maxstack 8
+    .locals init (string s)
+    ldarg.0 ldarg.1 call string Lua.RT::TypeName(object) ldarg.2
+    call string [System.Runtime]System.String::Concat(string, string, string) stloc.0
+    ldarg.3 brfalse.s done
+    ldloc.0 ldstr " (" ldarg.3 ldstr ")"
+    call string [System.Runtime]System.String::Concat(string, string, string, string) stloc.0
+  done:
+    ldloc.0 ret }
+
+  // Call, but with a source description of the callee so a failed call reads
+  // "attempt to call a nil value (global 'foo')". Delegates to Call on success.
+  .method public hidebysig static object[] CallH(object fn, object[] args, string hint) cil managed
+  { .maxstack 8
+    ldarg.0 isinst Lua.Closure brtrue.s cok
+    ldarg.0 ldstr "__call" call object Lua.RT::GetMeta(object, string) brtrue.s cok
+    ldstr "attempt to call a " ldarg.0 ldstr " value" ldarg.2
+    call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
+  cok:
+    ldarg.0 ldarg.1 tail. call object[] Lua.RT::Call(object, object[]) ret }
+
+  // CallH plus call-name tracking for debug.getinfo(level, "n"). Used at
+  // NON-tail call sites only: tail calls lose their name, exactly like Lua.
+  .method public hidebysig static object[] CallN(object fn, object[] args, string hint) cil managed
+  { .maxstack 8
+    .locals init (object[] r)
+    ldarg.2 call void [luabridge]LuaBridge.Engine::PushCallName(string)
+    .try
+    {
+      ldarg.0 ldarg.1 ldarg.2 call object[] Lua.RT::CallH(object, object[], string)
+      stloc.0 leave.s cn_done
+    }
+    finally
+    {
+      call void [luabridge]LuaBridge.Engine::PopCallName()
+      endfinally
+    }
+  cn_done:
+    ldloc.0 ret }
+
+  // Index, but with a source description of the indexed object.
+  .method public hidebysig static object IndexH(object obj, object key, string hint) cil managed
+  { .maxstack 8
+    ldarg.0 isinst Lua.Table brtrue.s iok
+    ldarg.0 ldstr "__index" call object Lua.RT::GetMeta(object, string) brtrue.s iok
+    ldstr "attempt to index a " ldarg.0 ldstr " value" ldarg.2
+    call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
+  iok:
+    ldarg.0 ldarg.1 call object Lua.RT::Index(object, object) ret }
+
+  // SetIndex with a source description of the assigned object.
+  .method public hidebysig static void SetIndexH(object obj, object key, object val, string hint) cil managed
+  { .maxstack 8
+    ldarg.0 isinst Lua.Table brtrue.s sok
+    ldarg.0 ldstr "__newindex" call object Lua.RT::GetMeta(object, string) brtrue.s sok
+    ldstr "attempt to index a " ldarg.0 ldstr " value" ldarg.3
+    call string Lua.RT::ErrMsg(string, object, string, string)
+    newobj instance void Lua.LuaError::.ctor(object) throw
+  sok:
+    ldarg.0 ldarg.1 ldarg.2 call void Lua.RT::SetIndex(object, object, object) ret }
+
   .method public hidebysig static object[] Call(object fn, object[] args) cil managed
   { .maxstack 8
     .locals init (class Lua.Closure c, object h)
@@ -1078,7 +1321,7 @@ RUNTIME_IL = r"""
     ldloc.0 ldfld class Lua.Func Lua.Closure::fn
     ldloc.0 ldfld object[] Lua.Closure::ups
     ldarg.1
-    callvirt instance object[] Lua.Func::Invoke(object[], object[])
+    tail. callvirt instance object[] Lua.Func::Invoke(object[], object[])
     ret }
 
   // first result or nil from a result array
@@ -1336,14 +1579,24 @@ RUNTIME_IL = r"""
   // ---- builtin: require(name) -> the standard library table of that name ----
   .method public hidebysig static object[] B_require(object[] upvals, object[] args) cil managed
   { .maxstack 8
-    .locals init (string name, object mod)
-    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object) stloc.0
-    ldsfld class Lua.Table Lua.RT::G ldloc.0 callvirt instance object Lua.Table::Get(object) stloc.1
-    ldloc.1 brtrue.s ok
-    // not a built-in library: load a compiled Lua module (<name>.dll)
-    ldloc.0 call object[] [luabridge]LuaBridge.Engine::Require(string) ret
-  ok:
-    ldloc.1 call object[] Lua.RT::One(object) ret }
+    // full resolution lives in the bridge: package.loaded -> preload ->
+    // package.path (Lua files) -> compiled <name>.dll. Builtin libs are found
+    // through package.loaded (prepopulated in InitLibs).
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    call object[] [luabridge]LuaBridge.Engine::Require(string) ret }
+
+  // package.searchpath(name, path [,sep [,rep]])
+  .method public hidebysig static object[] PKG_searchpath(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldc.i4.2 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.String
+    ldarg.1 ldc.i4.3 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.String
+    call object[] [luabridge]LuaBridge.Engine::PkgSearchPath(string, object, string, string) ret }
+
+  // package.loadlib(lib, func) -> nil, msg, "absent" (no dynamic C libraries)
+  .method public hidebysig static object[] PKG_loadlib(object[] u, object[] a) cil managed
+  { .maxstack 8 call object[] [luabridge]LuaBridge.Engine::PkgLoadlib() ret }
 
   // moduleinfo(name) -> table describing a loaded compiled module, or nil
   .method public hidebysig static object[] B_moduleinfo(object[] upvals, object[] args) cil managed
@@ -1362,13 +1615,69 @@ RUNTIME_IL = r"""
 
   .method public hidebysig static object[] D_getinfo(object[] upvals, object[] args) cil managed
   { .maxstack 8
-    .locals init (class Lua.Table t)
+    .locals init (class Lua.Table t, string src, int32 lvl, string nm)
+    // source name of an interpreter-loaded function, else "=?"
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    call string [luabridge]LuaBridge.Engine::FuncSource(object) stloc.1
+    ldloc.1 brtrue.s havesrc
+    ldstr "=?" stloc.1
+  havesrc:
     newobj instance void Lua.Table::.ctor() stloc.0
     ldloc.0 ldstr "currentline" ldc.r8 -1.0 box [System.Runtime]System.Double callvirt instance void Lua.Table::Set(object, object)
-    ldloc.0 ldstr "source" ldstr "=?" callvirt instance void Lua.Table::Set(object, object)
-    ldloc.0 ldstr "short_src" ldstr "?" callvirt instance void Lua.Table::Set(object, object)
+    ldloc.0 ldstr "source" ldloc.1 callvirt instance void Lua.Table::Set(object, object)
+    ldloc.0 ldstr "short_src" ldloc.1 callvirt instance void Lua.Table::Set(object, object)
     ldloc.0 ldstr "what" ldstr "Lua" callvirt instance void Lua.Table::Set(object, object)
+    // getinfo(level, ...): name/namewhat from the call-name stack
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.Double
+    brfalse.s gi_noname
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) unbox.any [System.Runtime]System.Double conv.i4 stloc.2
+    ldloc.2 call string [luabridge]LuaBridge.Engine::CallName(int32) stloc.3
+    ldloc.3 brfalse.s gi_noname
+    ldloc.0 ldstr "name" ldloc.3 callvirt instance void Lua.Table::Set(object, object)
+    ldloc.0 ldstr "namewhat" ldloc.2 call string [luabridge]LuaBridge.Engine::CallNameWhat(int32) callvirt instance void Lua.Table::Set(object, object)
+  gi_noname:
     ldloc.0 call object[] Lua.RT::One(object) ret }
+
+  // debug.getupvalue(f, n) -> (name, value) | nil
+  // Compiled closures carry their own Cell upvalues + names; interpreter-loaded
+  // ones are introspected through the bridge (Lua-CSharp LuaClosure).
+  .method public hidebysig static object[] D_getupvalue(object[] upvals, object[] args) cil managed
+  { .maxstack 8
+    .locals init (class Lua.Closure c, int32 n)
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) isinst Lua.Closure stloc.0
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) call float64 Lua.RT::ToNum(object) conv.i4 stloc.1
+    ldloc.0 brfalse.s gu_interp
+    ldloc.0 ldfld object[] Lua.Closure::upnames brfalse.s gu_interp
+    ldloc.1 ldc.i4.1 blt.s gu_nil
+    ldloc.1 ldloc.0 ldfld object[] Lua.Closure::ups ldlen conv.i4 bgt.s gu_nil
+    ldloc.0 ldfld object[] Lua.Closure::upnames ldloc.1 ldc.i4.1 sub ldelem.ref
+    ldloc.0 ldfld object[] Lua.Closure::ups ldloc.1 ldc.i4.1 sub ldelem.ref castclass Lua.Cell ldfld object Lua.Cell::v
+    call object[] Lua.RT::Pair(object, object) ret
+  gu_nil:
+    ldsfld object[] Lua.RT::EMPTY ret
+  gu_interp:
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) ldloc.1
+    call object[] [luabridge]LuaBridge.Engine::GetUpvalue(object, int32) ret }
+
+  // debug.setupvalue(f, n, v) -> name | nil
+  .method public hidebysig static object[] D_setupvalue(object[] upvals, object[] args) cil managed
+  { .maxstack 8
+    .locals init (class Lua.Closure c, int32 n)
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) isinst Lua.Closure stloc.0
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) call float64 Lua.RT::ToNum(object) conv.i4 stloc.1
+    ldloc.0 brfalse.s su_interp
+    ldloc.0 ldfld object[] Lua.Closure::upnames brfalse.s su_interp
+    ldloc.1 ldc.i4.1 blt.s su_nil
+    ldloc.1 ldloc.0 ldfld object[] Lua.Closure::ups ldlen conv.i4 bgt.s su_nil
+    ldloc.0 ldfld object[] Lua.Closure::ups ldloc.1 ldc.i4.1 sub ldelem.ref castclass Lua.Cell
+    ldarg.1 ldc.i4.2 call object Lua.RT::Arg(object[], int32) stfld object Lua.Cell::v
+    ldloc.0 ldfld object[] Lua.Closure::upnames ldloc.1 ldc.i4.1 sub ldelem.ref call object[] Lua.RT::One(object) ret
+  su_nil:
+    ldsfld object[] Lua.RT::EMPTY ret
+  su_interp:
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) ldloc.1
+    ldarg.1 ldc.i4.2 call object Lua.RT::Arg(object[], int32)
+    call object[] [luabridge]LuaBridge.Engine::SetUpvalue(object, int32, object) ret }
 
   // generic no-op returning nil
   .method public hidebysig static object[] Nop(object[] upvals, object[] args) cil managed
@@ -1378,11 +1687,9 @@ RUNTIME_IL = r"""
   // ---- os library ----
   .method public hidebysig static object[] OS_time(object[] upvals, object[] args) cil managed
   { .maxstack 8
-    .locals init (valuetype [System.Runtime]System.DateTimeOffset dt)
-    call valuetype [System.Runtime]System.DateTimeOffset [System.Runtime]System.DateTimeOffset::get_UtcNow()
-    stloc.0
-    ldloca.s 0 call instance int64 [System.Runtime]System.DateTimeOffset::ToUnixTimeSeconds()
-    conv.r8 box [System.Runtime]System.Double call object[] Lua.RT::One(object) ret }
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    call float64 [luabridge]LuaBridge.Engine::OsTime(object)
+    box [System.Runtime]System.Double call object[] Lua.RT::One(object) ret }
 
   .method public hidebysig static object[] OS_clock(object[] upvals, object[] args) cil managed
   { .maxstack 8
@@ -1391,10 +1698,14 @@ RUNTIME_IL = r"""
 
   .method public hidebysig static object[] OS_date(object[] upvals, object[] args) cil managed
   { .maxstack 8
-    .locals init (valuetype [System.Runtime]System.DateTime dt)
-    call valuetype [System.Runtime]System.DateTime [System.Runtime]System.DateTime::get_Now()
-    stloc.0
-    ldloca.s 0 constrained. [System.Runtime]System.DateTime callvirt instance string [System.Runtime]System.Object::ToString()
+    // format (arg0, may be nil), time (arg1, may be nil)
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) dup brtrue.s dt_have
+    pop ldnull br.s dt_cont
+  dt_have:
+    call string Lua.RT::ToStr(object)
+  dt_cont:
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32)
+    call object [luabridge]LuaBridge.Engine::OsDate(string, object)
     call object[] Lua.RT::One(object) ret }
 
   .method public hidebysig static object[] OS_getenv(object[] upvals, object[] args) cil managed
@@ -1827,22 +2138,44 @@ RUNTIME_IL = r"""
     ldloc.1 ldloc.s 4 and ldloc.2 shl
     or call object Lua.RT::BoxU32(int64) call object[] Lua.RT::One(object) ret }
 
-  // ---- builtin: collectgarbage (no-op stub) ----
+  // ---- builtin: collectgarbage ----
+  // "count" -> approximate KB used; any collecting option runs a real GC pass
+  // (and pending finalizers) so dropped file handles are actually released.
   .method public hidebysig static object[] B_collectgarbage(object[] upvals, object[] args) cil managed
   { .maxstack 8
+    .locals init (string cgopt)
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.String stloc.0
+    ldloc.0 ldstr "count" call bool [System.Runtime]System.String::op_Equality(string, string) brfalse.s docollect
+    ldc.i4.0 call int64 [System.Runtime]System.GC::GetTotalMemory(bool) conv.r8 ldc.r8 1024.0 div
+    box [System.Runtime]System.Double call object[] Lua.RT::One(object) ret
+  docollect:
+    // finalizable objects need a second pass: collect, run finalizers, collect.
+    call void [System.Runtime]System.GC::Collect()
+    call void [System.Runtime]System.GC::WaitForPendingFinalizers()
+    call void [System.Runtime]System.GC::Collect()
+    call void [System.Runtime]System.GC::WaitForPendingFinalizers()
     ldc.r8 0.0 box [System.Runtime]System.Double call object[] Lua.RT::One(object) ret }
 
   // ---- builtin: select(n, ...) ----
   .method public hidebysig static object[] B_select(object[] upvals, object[] args) cil managed
   { .maxstack 8
-    .locals init (object first)
+    .locals init (object first, int32 n)
     ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) stloc.0
     ldloc.0 isinst [System.Runtime]System.String brfalse.s byNum
     ldloc.0 castclass [System.Runtime]System.String ldstr "#"
     call bool [System.Runtime]System.String::op_Equality(string, string) brfalse.s byNum
     ldarg.1 ldlen conv.i4 ldc.i4.1 sub conv.r8 box [System.Runtime]System.Double call object[] Lua.RT::One(object) ret
   byNum:
-    ldarg.1 ldloc.0 call float64 Lua.RT::ToNum(object) conv.i4 call object[] Lua.RT::Rest(object[], int32) ret }
+    ldloc.0 call float64 Lua.RT::ToNum(object) conv.i4 stloc.1
+    // negative index counts from the end: n = (#args) + n  (args[0] is the index)
+    ldloc.1 ldc.i4.0 bge.s checkpos
+    ldloc.1 ldarg.1 ldlen conv.i4 add stloc.1
+  checkpos:
+    ldloc.1 ldc.i4.1 bge.s doRest
+    ldstr "bad argument #1 to 'select' (index out of range)"
+    newobj instance void Lua.LuaError::.ctor(object) throw
+  doRest:
+    ldarg.1 ldloc.1 call object[] Lua.RT::Rest(object[], int32) ret }
 
   // ---- builtin: rawget(t, k) ----
   .method public hidebysig static object[] B_rawget(object[] upvals, object[] args) cil managed
@@ -1905,7 +2238,8 @@ RUNTIME_IL = r"""
     ldloc.s 6 ldc.i4.0 conv.i8 bgt.s nonempty
     ldsfld object[] Lua.RT::EMPTY ret
   nonempty:
-    ldloc.s 6 ldc.i4 10000000 conv.i8 ble.s sized
+    // real Lua caps unpack by its stack limit (LUAI_MAXSTACK = 1M minus headroom)
+    ldloc.s 6 ldc.i4 999900 conv.i8 ble.s sized
     ldstr "too many results to unpack" newobj instance void Lua.LuaError::.ctor(object) throw
   sized:
     ldloc.s 6 conv.i4 newarr [System.Runtime]System.Object stloc.s 4
@@ -2046,6 +2380,33 @@ RUNTIME_IL = r"""
   // ============ load() bridge to the embedded Lua-CSharp interpreter ============
   // Single dispatch entry the C# bridge calls back into; keeps the bridge free of
   // any reference to our value types.
+  // clone a closure with fresh nil upvalues (dump/load loses upvalue values but
+  // keeps their names/structure); non-closures are returned unchanged.
+  .method public hidebysig static object CloneFresh(object o) cil managed
+  { .maxstack 8
+    .locals init (class Lua.Closure c, class Lua.Closure nc, object[] nu, int32 i, int32 n)
+    ldarg.0 isinst Lua.Closure stloc.0
+    ldloc.0 brfalse.s cf_asis
+    // only compiled closures (with named Cell upvalues) get a fresh-upvalue clone;
+    // host-backed closures store a delegate in ups[0] and must not be touched.
+    ldloc.0 ldfld object[] Lua.Closure::upnames brtrue.s cf_have
+  cf_asis:
+    ldarg.0 ret
+  cf_have:
+    ldloc.0 ldfld object[] Lua.Closure::ups ldlen conv.i4 stloc.s 4
+    ldloc.s 4 newarr [System.Runtime]System.Object stloc.2
+    ldc.i4.0 stloc.3
+  cf_loop:
+    ldloc.3 ldloc.s 4 bge.s cf_done
+    ldloc.2 ldloc.3 ldnull newobj instance void Lua.Cell::.ctor(object) stelem.ref
+    ldloc.3 ldc.i4.1 add stloc.3 br.s cf_loop
+  cf_done:
+    ldloc.0 ldfld class Lua.Func Lua.Closure::fn
+    ldloc.2
+    newobj instance void Lua.Closure::.ctor(class Lua.Func, object[]) stloc.1
+    ldloc.1 ldloc.0 ldfld object[] Lua.Closure::upnames stfld object[] Lua.Closure::upnames
+    ldloc.1 ret }
+
   .method public hidebysig static object[] HostDispatch(int32 op, object[] a) cil managed
   {
     .maxstack 8
@@ -2059,9 +2420,18 @@ RUNTIME_IL = r"""
     ldarg.0 ldc.i4.7 beq tostr
     ldarg.0 ldc.i4.8 beq errval
     ldarg.0 ldc.i4.s 9 beq raise
+    ldarg.0 ldc.i4.s 10 beq index
+    ldarg.0 ldc.i4.s 11 beq cloneclo
     ldsfld object[] Lua.RT::EMPTY ret
+  cloneclo:
+    // op 11: clone a closure with fresh (nil) upvalues (string.dump/load reset)
+    ldarg.1 ldc.i4.0 ldelem.ref call object Lua.RT::CloneFresh(object) call object[] Lua.RT::One(object) ret
   tostr:
     ldarg.1 ldc.i4.0 ldelem.ref call string Lua.RT::ToStr(object) call object[] Lua.RT::One(object) ret
+  index:
+    // op 10: metatable-aware index (a[0])[a[1]]
+    ldarg.1 ldc.i4.0 ldelem.ref ldarg.1 ldc.i4.1 ldelem.ref
+    call object Lua.RT::Index(object, object) call object[] Lua.RT::One(object) ret
   errval:
     // op 8: extract the Lua error value from a caught exception
     ldarg.1 ldc.i4.0 ldelem.ref isinst Lua.LuaError dup brtrue.s isle
@@ -2118,9 +2488,13 @@ RUNTIME_IL = r"""
   .method public hidebysig static object[] B_load(object[] upvals, object[] args) cil managed
   {
     .maxstack 8
-    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    // load(chunk [,name [,mode [,env]]]); chunk may be a string or a reader fn
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
     ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.String
-    call object[] [luabridge]LuaBridge.Engine::Load(string, string)
+    ldarg.1 ldc.i4.2 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.String
+    ldarg.1 ldc.i4.3 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldlen conv.i4 ldc.i4.3 cgt    // envGiven = (#args > 3)
+    call object[] [luabridge]LuaBridge.Engine::LoadDispatch(object, string, string, object, bool)
     ret
   }
 
@@ -2149,19 +2523,31 @@ RUNTIME_IL = r"""
 
   .method public hidebysig static object[] B_pairs(object[] upvals, object[] args) cil managed
   { .maxstack 8
-    .locals init (object[] r)
+    .locals init (object[] r, object t, object h)
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) stloc.1
+    // honor __pairs metamethod if present
+    ldloc.1 ldstr "__pairs" call object Lua.RT::GetMeta(object, string) stloc.2
+    ldloc.2 brfalse.s deflt
+    ldloc.2 ldloc.1 call object[] Lua.RT::One(object) call object[] Lua.RT::Call(object, object[]) ret
+  deflt:
     ldc.i4.3 newarr [System.Runtime]System.Object stloc.0
     ldloc.0 ldc.i4.0 ldsfld object Lua.RT::NextIterC stelem.ref
-    ldloc.0 ldc.i4.1 ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) stelem.ref
+    ldloc.0 ldc.i4.1 ldloc.1 stelem.ref
     ldloc.0 ldc.i4.2 ldnull stelem.ref
     ldloc.0 ret }
 
   .method public hidebysig static object[] B_ipairs(object[] upvals, object[] args) cil managed
   { .maxstack 8
-    .locals init (object[] r)
+    .locals init (object[] r, object t, object h)
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) stloc.1
+    // honor __ipairs metamethod if present (Lua 5.2)
+    ldloc.1 ldstr "__ipairs" call object Lua.RT::GetMeta(object, string) stloc.2
+    ldloc.2 brfalse.s deflt
+    ldloc.2 ldloc.1 call object[] Lua.RT::One(object) call object[] Lua.RT::Call(object, object[]) ret
+  deflt:
     ldc.i4.3 newarr [System.Runtime]System.Object stloc.0
     ldloc.0 ldc.i4.0 ldsfld object Lua.RT::IPIter stelem.ref
-    ldloc.0 ldc.i4.1 ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) stelem.ref
+    ldloc.0 ldc.i4.1 ldloc.1 stelem.ref
     ldloc.0 ldc.i4.2 ldc.r8 0.0 box [System.Runtime]System.Double stelem.ref
     ldloc.0 ret }
 
@@ -2501,6 +2887,13 @@ RUNTIME_IL = r"""
     ldsfld object[] Lua.RT::EMPTY ret
   threeArg:
     ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) call float64 Lua.RT::ToNum(object) conv.i4 stloc.2
+    // validate position: 1 <= pos <= #t+1
+    ldloc.2 ldc.i4.1 blt.s posbad
+    ldloc.2 ldloc.1 ldc.i4.1 add bgt.s posbad
+    br.s posok
+  posbad:
+    ldstr "bad argument #2 to 'insert' (position out of bounds)" newobj instance void Lua.LuaError::.ctor(object) throw
+  posok:
     ldarg.1 ldc.i4.2 call object Lua.RT::Arg(object[], int32) stloc.3
     // shift up: for k=n down to pos: t[k+1]=t[k]
     ldloc.1 stloc.s 4
@@ -2525,6 +2918,14 @@ RUNTIME_IL = r"""
     call float64 Lua.RT::ToNum(object) conv.i4
   setPos:
     stloc.2
+    // validate: when pos != #t, require 1 <= pos <= #t+1
+    ldloc.2 ldloc.1 beq.s posok
+    ldloc.2 ldc.i4.1 blt.s posbad
+    ldloc.2 ldloc.1 ldc.i4.1 add bgt.s posbad
+    br.s posok
+  posbad:
+    ldstr "bad argument #1 to 'remove' (position out of bounds)" newobj instance void Lua.LuaError::.ctor(object) throw
+  posok:
     ldloc.1 ldc.i4.0 bne.un.s nonEmpty
     ldnull call object[] Lua.RT::One(object) ret
   nonEmpty:
@@ -2537,7 +2938,7 @@ RUNTIME_IL = r"""
     callvirt instance void Lua.Table::Set(object, object)
     ldloc.s 4 ldc.i4.1 add stloc.s 4 br.s shift
   tail:
-    ldloc.0 ldloc.1 conv.r8 box [System.Runtime]System.Double ldnull callvirt instance void Lua.Table::Set(object, object)
+    ldloc.0 ldloc.s 4 conv.r8 box [System.Runtime]System.Double ldnull callvirt instance void Lua.Table::Set(object, object)
     ldloc.3 call object[] Lua.RT::One(object) ret }
 
   // table.concat(t [, sep [, i [, j]]])
@@ -2590,30 +2991,225 @@ RUNTIME_IL = r"""
     ldloc.s 6 callvirt instance string [System.Runtime]System.Object::ToString() call object[] Lua.RT::One(object) ret }
 
   // table length as int32 (border)
+  // O(log n) table border (Lua's unbound_search): double to bracket a nil, then
+  // binary-search. Get is O(1), so this keeps `#t` and `t[#t+1]=v` loops fast
+  // (the old linear scan made appends O(n^2)).
   .method public hidebysig static int32 Len2(class Lua.Table t) cil managed
   { .maxstack 8
-    .locals init (int32 n)
-    ldc.i4.0 stloc.0
-  loop:
-    ldarg.0 ldloc.0 ldc.i4.1 add conv.r8 box [System.Runtime]System.Double
-    callvirt instance object Lua.Table::Get(object)
-    brfalse.s done
-    ldloc.0 ldc.i4.1 add stloc.0 br.s loop
-  done:
+    .locals init (int32 i, int32 j, int32 m)
+    // t[1] == nil -> border 0
+    ldarg.0 ldc.i4.1 conv.r8 box [System.Runtime]System.Double callvirt instance object Lua.Table::Get(object)
+    brtrue.s nonempty
+    ldc.i4.0 ret
+  nonempty:
+    ldc.i4.1 stloc.0
+    ldc.i4.2 stloc.1
+  dbl:
+    ldarg.0 ldloc.1 conv.r8 box [System.Runtime]System.Double callvirt instance object Lua.Table::Get(object)
+    brfalse.s bin
+    ldloc.1 stloc.0
+    ldloc.1 ldc.i4 0x3FFFFFFF bgt.s lin
+    ldloc.1 ldc.i4.2 mul stloc.1
+    br.s dbl
+  lin:
+    // pathological huge/sparse case: fall back to a linear walk from i
+    ldarg.0 ldloc.0 ldc.i4.1 add conv.r8 box [System.Runtime]System.Double callvirt instance object Lua.Table::Get(object)
+    brfalse.s lindone
+    ldloc.0 ldc.i4.1 add stloc.0 br.s lin
+  lindone:
+    ldloc.0 ret
+  bin:
+    // invariant: t[i] != nil, t[j] == nil, i < j
+    ldloc.1 ldloc.0 sub ldc.i4.1 ble.s bindone
+    ldloc.0 ldloc.1 add ldc.i4.2 div stloc.2
+    ldarg.0 ldloc.2 conv.r8 box [System.Runtime]System.Double callvirt instance object Lua.Table::Get(object)
+    brfalse.s mnil
+    ldloc.2 stloc.0 br.s bin
+  mnil:
+    ldloc.2 stloc.1 br.s bin
+  bindone:
     ldloc.0 ret }
 
-  .method public hidebysig static object[] IO_write(object[] u, object[] a) cil managed
+  // ---- io library (file handles via the C# bridge) ----
+  .method public hidebysig static object[] IO_open(object[] u, object[] a) cil managed
   { .maxstack 8
-    .locals init (int32 i, int32 n)
-    ldarg.1 ldlen conv.i4 stloc.1
-    ldc.i4.0 stloc.0
-  loop:
-    ldloc.0 ldloc.1 bge.s done
-    ldarg.1 ldloc.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
-    call void [System.Console]System.Console::Write(string)
-    ldloc.0 ldc.i4.1 add stloc.0 br.s loop
-  done:
-    ldsfld object[] Lua.RT::EMPTY ret }
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) dup brtrue.s hm
+    pop ldnull br.s cm
+  hm:
+    call string Lua.RT::ToStr(object)
+  cm:
+    call object[] [luabridge]LuaBridge.Engine::IoOpen(string, string) ret }
+
+  .method public hidebysig static object[] IO_write(object[] u, object[] a) cil managed
+  { .maxstack 8 ldarg.1 call object[] [luabridge]LuaBridge.Engine::IoWrite(object[]) ret }
+
+  .method public hidebysig static object[] IO_read(object[] u, object[] a) cil managed
+  { .maxstack 8 ldarg.1 call object[] [luabridge]LuaBridge.Engine::IoRead(object[]) ret }
+
+  .method public hidebysig static object[] IO_close(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) dup brtrue.s have
+    pop ldnull call object [luabridge]LuaBridge.Engine::IoOutput(object)
+  have:
+    call object[] [luabridge]LuaBridge.Engine::IoClose(object) ret }
+
+  .method public hidebysig static object[] IO_output(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    call object [luabridge]LuaBridge.Engine::IoOutput(object) call object[] Lua.RT::One(object) ret }
+
+  .method public hidebysig static object[] IO_input(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    call object [luabridge]LuaBridge.Engine::IoInput(object) call object[] Lua.RT::One(object) ret }
+
+  .method public hidebysig static object[] IO_lines(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldc.i4.1 call object[] Lua.RT::Rest(object[], int32)
+    ldc.i4.1 call object [luabridge]LuaBridge.Engine::IoLines(object, object[], bool)
+    call object[] Lua.RT::One(object) ret }
+
+  .method public hidebysig static object[] IO_type(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    call string [luabridge]LuaBridge.Engine::IoType(object) call object[] Lua.RT::One(object) ret }
+
+  .method public hidebysig static object[] IO_flush(object[] u, object[] a) cil managed
+  { .maxstack 8 call void [luabridge]LuaBridge.Engine::IoFlush() ldsfld object[] Lua.RT::EMPTY ret }
+
+  .method public hidebysig static object[] IO_tmpfile(object[] u, object[] a) cil managed
+  { .maxstack 8 call object[] [luabridge]LuaBridge.Engine::IoTmpfile() ret }
+
+  .method public hidebysig static object[] IO_popen(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.String
+    call object[] [luabridge]LuaBridge.Engine::IoPopen(string, string) ret }
+
+  // ---- file handle methods (self = a LuaFile) ----
+  .method public hidebysig static object[] F_write(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldc.i4.1 call object[] Lua.RT::Rest(object[], int32)
+    call object[] [luabridge]LuaBridge.Engine::IoWriteFile(object, object[]) ret }
+
+  .method public hidebysig static object[] F_read(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldc.i4.1 call object[] Lua.RT::Rest(object[], int32)
+    call object[] [luabridge]LuaBridge.Engine::IoReadFile(object, object[]) ret }
+
+  .method public hidebysig static object[] F_close(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    call object[] [luabridge]LuaBridge.Engine::IoClose(object) ret }
+
+  .method public hidebysig static object[] F_lines(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldc.i4.1 call object[] Lua.RT::Rest(object[], int32)
+    ldc.i4.0 call object [luabridge]LuaBridge.Engine::IoLines(object, object[], bool)
+    call object[] Lua.RT::One(object) ret }
+
+  .method public hidebysig static object[] F_flush(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    call object[] [luabridge]LuaBridge.Engine::FileFlush(object) ret }
+
+  .method public hidebysig static object[] F_setvbuf(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    call object[] [luabridge]LuaBridge.Engine::FileSetvbuf(object, string) ret }
+
+  .method public hidebysig static object[] F_seek(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) dup brtrue.s hw
+    pop ldstr "cur" br.s sw
+  hw:
+    call string Lua.RT::ToStr(object)
+  sw:
+    ldarg.1 ldc.i4.2 call object Lua.RT::Arg(object[], int32) dup brtrue.s ho
+    pop ldc.r8 0.0 br.s so
+  ho:
+    call float64 Lua.RT::ToNum(object)
+  so:
+    call object[] [luabridge]LuaBridge.Engine::FileSeek(object, string, float64) ret }
+
+  // ---- os file ops ----
+  .method public hidebysig static object[] OS_tmpname(object[] u, object[] a) cil managed
+  { .maxstack 8 call string [luabridge]LuaBridge.Engine::OsTmpname() call object[] Lua.RT::One(object) ret }
+
+  .method public hidebysig static object[] OS_remove(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    call object[] [luabridge]LuaBridge.Engine::OsRemove(string) ret }
+
+  .method public hidebysig static object[] OS_rename(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    call object[] [luabridge]LuaBridge.Engine::OsRename(string, string) ret }
+
+  // ---- dofile / loadfile ----
+  .method public hidebysig static object[] B_dofile(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    call object[] [luabridge]LuaBridge.Engine::DoFile(string) ret }
+
+  .method public hidebysig static object[] B_loadfile(object[] u, object[] a) cil managed
+  { .maxstack 8
+    // loadfile(name [,mode [,env]])
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) call string Lua.RT::ToStr(object)
+    ldarg.1 ldc.i4.1 call object Lua.RT::Arg(object[], int32) isinst [System.Runtime]System.String
+    ldarg.1 ldc.i4.2 call object Lua.RT::Arg(object[], int32)
+    ldarg.1 ldlen conv.i4 ldc.i4.2 cgt    // envGiven = (#args > 2)
+    call object[] [luabridge]LuaBridge.Engine::LoadFileMode(string, string, object, bool) ret }
+
+  // string.dump(f [,strip]) -> opaque binary handle (in-process; see Engine).
+  // C-side builtins cannot be dumped (matches Lua).
+  .method public hidebysig static object[] B_dump(object[] u, object[] a) cil managed
+  { .maxstack 8
+    .locals init (object fn)
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) stloc.0
+    ldloc.0 isinst Lua.Closure
+    dup brtrue.s chkbuiltin
+    pop br.s dodump
+  chkbuiltin:
+    ldfld bool Lua.Closure::builtin brfalse.s dodump
+    ldstr "unable to dump given function" newobj instance void Lua.LuaError::.ctor(object) throw
+  dodump:
+    ldloc.0 call string [luabridge]LuaBridge.Engine::DumpFunc(object)
+    call object[] Lua.RT::One(object) ret }
+
+  // os.setlocale([locale [, category]]) -> the locale name (always "C" here)
+  .method public hidebysig static object[] OS_setlocale(object[] u, object[] a) cil managed
+  { .maxstack 8 ldstr "C" call object[] Lua.RT::One(object) ret }
+
+  // ---- utf8 library (pure C#) ----
+  .method public hidebysig static object[] U_char(object[] u, object[] a) cil managed
+  { .maxstack 8 ldarg.1 call object[] [luabridge]LuaBridge.Engine::Utf8Char(object[]) ret }
+  .method public hidebysig static object[] U_codepoint(object[] u, object[] a) cil managed
+  { .maxstack 8 ldarg.1 call object[] [luabridge]LuaBridge.Engine::Utf8Codepoint(object[]) ret }
+  .method public hidebysig static object[] U_len(object[] u, object[] a) cil managed
+  { .maxstack 8 ldarg.1 call object[] [luabridge]LuaBridge.Engine::Utf8Len(object[]) ret }
+  .method public hidebysig static object[] U_offset(object[] u, object[] a) cil managed
+  { .maxstack 8 ldarg.1 call object[] [luabridge]LuaBridge.Engine::Utf8Offset(object[]) ret }
+  .method public hidebysig static object[] U_codes(object[] u, object[] a) cil managed
+  { .maxstack 8 ldarg.1 call object[] [luabridge]LuaBridge.Engine::Utf8Codes(object[]) ret }
+
+  // os.execute([cmd]) -> true (shell present) | (ok, "exit", code)
+  .method public hidebysig static object[] OS_execute(object[] u, object[] a) cil managed
+  { .maxstack 8
+    ldarg.1 ldc.i4.0 call object Lua.RT::Arg(object[], int32) dup brtrue.s hc
+    pop ldnull br.s cc
+  hc:
+    call string Lua.RT::ToStr(object)
+  cc:
+    call object[] [luabridge]LuaBridge.Engine::OsExecute(string) ret }
 }
 // =================== end Lua runtime support ===================
 """

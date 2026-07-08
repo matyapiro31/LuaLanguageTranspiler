@@ -7,6 +7,7 @@ runtime types and `[luabridge]` for the C# bridge (load/patterns/coroutines/form
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -14,8 +15,49 @@ from .parser import parse
 from .codegen import Compiler, FuncGen
 from .runtime_il import RUNTIME_IL
 
-ILASM = r"C:\Users\Akira\AppData\Local\dotnet-tools\ilasm.exe"
-DOTNET = r"C:\Program Files\dotnet\dotnet.exe"
+
+def _find_tool(env_var, names, extra_dirs):
+    """Locate a CLI tool portably: env var > PATH > well-known directories.
+    Falls back to the bare command name so subprocess resolves via PATH at
+    run time (and fails with a clear FileNotFoundError if truly absent)."""
+    p = os.environ.get(env_var)
+    if p and os.path.isfile(p):
+        return p
+    for n in names:
+        w = shutil.which(n)
+        if w:
+            return w
+    for d in extra_dirs:
+        if not d:
+            continue
+        for n in names:
+            c = os.path.join(d, n)
+            if os.path.isfile(c):
+                return c
+    return names[-1]
+
+
+_HOME = os.path.expanduser("~")
+ILASM = _find_tool(
+    "LUAC_ILASM",
+    ["ilasm.exe", "ilasm"] if os.name == "nt" else ["ilasm"],
+    [
+        os.path.join(_HOME, ".dotnet", "tools"),   # dotnet global tools (all OSes)
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "dotnet-tools"),
+    ],
+)
+DOTNET = _find_tool(
+    "LUAC_DOTNET",
+    ["dotnet.exe", "dotnet"] if os.name == "nt" else ["dotnet"],
+    [
+        os.environ.get("DOTNET_ROOT", ""),
+        r"C:\Program Files\dotnet" if os.name == "nt" else None,
+        "/usr/local/share/dotnet",   # macOS default install
+        "/usr/share/dotnet",         # linux distro packages
+        "/usr/lib/dotnet",
+        os.path.join(_HOME, ".dotnet"),
+    ],
+)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runtime_il.py")
@@ -150,7 +192,7 @@ def ensure_luart():
     il_path = os.path.join(LUART_DIR, "luart.il")
     with open(il_path, "w", encoding="utf-8") as f:
         f.write(LUART_HEADER + RUNTIME_IL)
-    res = subprocess.run([ILASM, il_path, "/dll", "/output:" + LUART_DLL],
+    res = subprocess.run([ILASM, il_path, "-dll", "-output:" + LUART_DLL],
                          capture_output=True, text=True)
     if res.returncode != 0 or not os.path.exists(LUART_DLL):
         sys.stderr.write(res.stdout + "\n" + res.stderr + "\n")
@@ -189,7 +231,7 @@ def compile_file(path, outdir=None, run=False, release=False):
         f.write(il)
 
     res = subprocess.run(
-        [ILASM, il_path, "/exe", "/output:" + exe_path],
+        [ILASM, il_path, "-exe", "-output:" + exe_path],
         capture_output=True, text=True,
     )
     if res.returncode != 0 or not os.path.exists(exe_path):
@@ -218,7 +260,7 @@ def compile_module(path, outdir=None, module_name=None, release=False):
     il = compile_module_to_il(src, asm_name=base, filename=path)
     with open(il_path, "w", encoding="utf-8") as f:
         f.write(il)
-    res = subprocess.run([ILASM, il_path, "/dll", "/output:" + dll_path],
+    res = subprocess.run([ILASM, il_path, "-dll", "-output:" + dll_path],
                          capture_output=True, text=True)
     if res.returncode != 0 or not os.path.exists(dll_path):
         sys.stderr.write(res.stdout + "\n" + res.stderr + "\n")

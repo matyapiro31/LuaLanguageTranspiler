@@ -154,6 +154,34 @@ class FuncGen:
             return idx
         return None
 
+    def _is_upval(self, name):
+        """Read-only check: is `name` an upvalue (a local of some ancestor)?"""
+        if name in self.upval_set:
+            return True
+        p = self.parent
+        while p is not None:
+            if p.find_local(name) is not None:
+                return True
+            p = p.parent
+        return False
+
+    def describe(self, node):
+        """A Lua-style operand description ("global 'x'", "field 'y'"), or None."""
+        if isinstance(node, ast.Name):
+            if self.find_local(node.name) is not None:
+                kind = "local"
+            elif self._is_upval(node.name):
+                kind = "upvalue"
+            else:
+                kind = "global"
+            return f"{kind} '{node.name}'"
+        if isinstance(node, ast.Index):
+            # a.b -> field 'b'; a[k] with a dynamic key -> field '?' (like Lua)
+            if isinstance(node.key, ast.String):
+                return f"field '{node.key.value}'"
+            return "field '?'"
+        return None
+
     def declare_local(self, name):
         """Allocate a fresh cell slot; value to wrap must be on the stack."""
         self.emit(f"newobj instance void {CELL}::.ctor(object)")
@@ -236,16 +264,48 @@ class FuncGen:
         self.assign_to(node.target, tmp)
 
     def st_Assign(self, node):
+        # Lua resolves assignment targets before the right-hand side, so an
+        # upvalue named on the LHS gets its index before ones used in the RHS.
+        # Pre-register them here so upvalue order matches (debug.getupvalue).
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name) and self.find_local(tgt.name) is None:
+                self.find_upval(tgt.name)
+        # Lua evaluates every target's table and key expressions BEFORE any value
+        # is assigned (so `i, a[i] = j, k` indexes with the OLD i). Pre-evaluate
+        # Index targets into temps, then compute the values, then store.
+        prepped = []
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Index):
+                self.gen_expr(tgt.obj)
+                oslot = self.new_local()
+                self.emit(f"stloc {oslot}")
+                self.gen_expr(tgt.key)
+                kslot = self.new_local()
+                self.emit(f"stloc {kslot}")
+                prepped.append((tgt, oslot, kslot))
+            else:
+                prepped.append((tgt, None, None))
         arr = self.new_local("object[]")
         self.gen_exprlist(node.exprs)
         self.emit(f"stloc {arr}")
-        for i, tgt in enumerate(node.targets):
+        for i, (tgt, oslot, kslot) in enumerate(prepped):
             val = self.new_local()
             self.emit(f"ldloc {arr}")
             self.emit(f"ldc.i4 {i}")
             self.emit("call object Lua.RT::Arg(object[], int32)")
             self.emit(f"stloc {val}")
-            self.assign_to(tgt, val)
+            if oslot is None:
+                self.assign_to(tgt, val)
+            else:
+                self.emit(f"ldloc {oslot}")
+                self.emit(f"ldloc {kslot}")
+                self.emit(f"ldloc {val}")
+                odesc = self.describe(tgt.obj)
+                if odesc:
+                    self.emit(il_string(odesc))
+                    self.emit("call void Lua.RT::SetIndexH(object, object, object, string)")
+                else:
+                    self.emit("call void Lua.RT::SetIndex(object, object, object)")
 
     def assign_to(self, tgt, value_slot):
         if isinstance(tgt, ast.Name):
@@ -254,7 +314,12 @@ class FuncGen:
             self.gen_expr(tgt.obj)
             self.gen_expr(tgt.key)
             self.emit(f"ldloc {value_slot}")
-            self.emit("call void Lua.RT::SetIndex(object, object, object)")
+            odesc = self.describe(tgt.obj)
+            if odesc:
+                self.emit(il_string(odesc))
+                self.emit("call void Lua.RT::SetIndexH(object, object, object, string)")
+            else:
+                self.emit("call void Lua.RT::SetIndex(object, object, object)")
         else:
             raise CodegenError("invalid assignment target")
 
@@ -315,14 +380,17 @@ class FuncGen:
         limit = self.new_local("float64")
         step = self.new_local("float64")
         self.gen_expr(node.start)
-        self.emit("call float64 Lua.RT::ToNum(object)")
+        self.emit('ldstr "initial value"')
+        self.emit("call float64 Lua.RT::ForNum(object, string)")
         self.emit(f"stloc {idx}")
         self.gen_expr(node.stop)
-        self.emit("call float64 Lua.RT::ToNum(object)")
+        self.emit('ldstr "limit"')
+        self.emit("call float64 Lua.RT::ForNum(object, string)")
         self.emit(f"stloc {limit}")
         if node.step is not None:
             self.gen_expr(node.step)
-            self.emit("call float64 Lua.RT::ToNum(object)")
+            self.emit('ldstr "step"')
+            self.emit("call float64 Lua.RT::ForNum(object, string)")
         else:
             self.emit("ldc.r8 1.0")
         self.emit(f"stloc {step}")
@@ -421,6 +489,11 @@ class FuncGen:
                 self.gen_expr(e)
                 self.emit("pop")
             self.emit("ret")
+        elif len(node.exprs) == 1 and isinstance(node.exprs[0], (ast.Call, ast.MethodCall)):
+            # `return f(args)` is a tail call: forward the call's results directly
+            # with a proper tail call (no Cat wrapper) so recursion stays flat.
+            self.gen_call(node.exprs[0], tail=True)
+            self.emit("ret")
         else:
             self.gen_exprlist(node.exprs)
             self.emit("ret")
@@ -509,7 +582,12 @@ class FuncGen:
     def ex_Index(self, n):
         self.gen_expr(n.obj)
         self.gen_expr(n.key)
-        self.emit("call object Lua.RT::Index(object, object)")
+        odesc = self.describe(n.obj)
+        if odesc:
+            self.emit(il_string(odesc))
+            self.emit("call object Lua.RT::IndexH(object, object, string)")
+        else:
+            self.emit("call object Lua.RT::Index(object, object)")
 
     def ex_Call(self, n):
         self.gen_call(n)
@@ -585,34 +663,71 @@ class FuncGen:
             raise CodegenError(f"unsupported binary op {n.op}")
         self.gen_expr(n.left)
         self.gen_expr(n.right)
-        self.emit(f"call object Lua.RT::{helper}(object, object)")
+        # arithmetic and concat carry operand descriptions for Lua-style errors
+        # ("attempt to perform arithmetic on a nil value (global 'x')").
+        if n.op in self.DESC_BINOPS:
+            self._emit_desc(n.left)
+            self._emit_desc(n.right)
+            self.emit(f"call object Lua.RT::{helper}(object, object, string, string)")
+        else:
+            self.emit(f"call object Lua.RT::{helper}(object, object)")
+
+    DESC_BINOPS = {"+", "-", "*", "/", "//", "%", "^", ".."}
+
+    def _emit_desc(self, node):
+        d = self.describe(node)
+        self.emit(il_string(d) if d else "ldnull")
 
     def ex_UnOp(self, n):
         self.gen_expr(n.operand)
         if n.op == "-":
-            self.emit("call object Lua.RT::Neg(object)")
+            self._emit_desc(n.operand)
+            self.emit("call object Lua.RT::Neg(object, string)")
         elif n.op == "not":
             self.emit("call object Lua.RT::Not(object)")
         elif n.op == "#":
-            self.emit("call object Lua.RT::Len(object)")
+            self._emit_desc(n.operand)
+            self.emit("call object Lua.RT::Len(object, string)")
         else:
             raise CodegenError(f"unsupported unary op {n.op}")
 
     # ---- calls (leave object[]) ----
-    def gen_call(self, node):
+    def gen_call(self, node, tail=False):
         if isinstance(node, ast.MethodCall):
             self.gen_expr(node.obj)
             objslot = self.new_local()
             self.emit(f"stloc {objslot}")
             self.emit(f"ldloc {objslot}")
             self.emit(il_string(node.method))
-            self.emit("call object Lua.RT::Index(object, object)")
+            # index the receiver for the method; describe it if it might be nil
+            odesc = self.describe(node.obj)
+            if odesc:
+                self.emit(il_string(odesc))
+                self.emit("call object Lua.RT::IndexH(object, object, string)")
+            else:
+                self.emit("call object Lua.RT::Index(object, object)")
             args = [_SlotExpr(objslot)] + list(node.args)
             self.gen_exprlist(args)
+            hint = f"method '{node.method}'"
         else:
             self.gen_expr(node.func)
             self.gen_exprlist(node.args)
-        self.emit("call object[] Lua.RT::Call(object, object[])")
+            hint = self.describe(node.func)
+        # `tail.` lets the CLR reuse the frame for a proper tail call, so deep
+        # tail recursion (Lua guarantees it) doesn't overflow the .NET stack.
+        # CallH (which adds a callee description to a "call" error) also tail-calls
+        # through, so descriptive errors and TCO coexist. Non-tail sites use CallN,
+        # which additionally tracks the callee name for debug.getinfo(l, "n") —
+        # tail calls don't (a tail call loses its name, exactly like Lua).
+        if hint is None:
+            prefix = "tail. " if tail else ""
+            self.emit(prefix + "call object[] Lua.RT::Call(object, object[])")
+        elif tail:
+            self.emit(il_string(hint))
+            self.emit("tail. call object[] Lua.RT::CallH(object, object[], string)")
+        else:
+            self.emit(il_string(hint))
+            self.emit("call object[] Lua.RT::CallN(object, object[], string)")
 
     # ---- nested function definition ----
     def gen_function(self, fnode):
@@ -640,6 +755,17 @@ class FuncGen:
         self.emit("newobj instance void Lua.Func::.ctor(object, native int)")
         self.emit(f"ldloc {upslot}")
         self.emit("newobj instance void Lua.Closure::.ctor(class Lua.Func, object[])")
+        # record upvalue names on the closure (for debug.getupvalue/setupvalue)
+        if ups:
+            self.emit("dup")
+            self.emit(f"ldc.i4 {len(ups)}")
+            self.emit("newarr " + OBJ)
+            for i, name in enumerate(ups):
+                self.emit("dup")
+                self.emit(f"ldc.i4 {i}")
+                self.emit(il_string(name))
+                self.emit("stelem.ref")
+            self.emit("stfld object[] Lua.Closure::upnames")
 
     def compile_function_body(self, fnode):
         # bind parameters from args

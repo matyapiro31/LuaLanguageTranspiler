@@ -49,6 +49,12 @@ namespace LuaBridge
             return new object[] { current, false };
         }
 
+        // Nested-resume depth guard: real Lua caps nested calls (LUAI_MAXCCALLS)
+        // and raises "stack overflow"; without this, mutual coroutine recursion
+        // (create+resume in a loop) would spawn threads forever and hang.
+        static int resumeDepth;
+        const int MaxResumeDepth = 200;
+
         public static object[] Resume(object coObj, object[] args)
         {
             var co = (Coro)coObj;
@@ -56,7 +62,15 @@ namespace LuaBridge
                 return new object[] { false, "cannot resume dead coroutine" };
             if (co.Status != "suspended")
                 return new object[] { false, "cannot resume non-suspended coroutine" };
+            if (resumeDepth >= MaxResumeDepth)
+                return new object[] { false, "stack overflow" };
+            resumeDepth++;
+            try { return ResumeInner(co, args); }
+            finally { resumeDepth--; }
+        }
 
+        static object[] ResumeInner(Coro co, object[] args)
+        {
             var prev = current;
             if (prev != null) prev.Status = "normal";
             co.Status = "running";

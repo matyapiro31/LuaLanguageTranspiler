@@ -36,7 +36,7 @@ def run_one(path):
     open(il_path, "w", encoding="utf-8").write(il)
     # 2) ilasm
     exe = os.path.join(OUT, base + ".exe")
-    r = subprocess.run([ILASM, il_path, "/exe", "/output:" + exe],
+    r = subprocess.run([ILASM, il_path, "-exe", "-output:" + exe],
                        capture_output=True, text=True)
     if r.returncode != 0 or not os.path.exists(exe):
         errs = [l for l in r.stdout.splitlines() if "error" in l.lower()]
