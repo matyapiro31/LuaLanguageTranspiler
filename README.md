@@ -31,6 +31,15 @@ export LUAC_ILASM=/path/to/ilasm
 
 Works on Windows, macOS and Linux, and from any shell (sh/bash/zsh/PowerShell).
 
+**Lua-CSharp needs no manual setup.** The interpreter layer (used by debug
+builds and the test suite for `load`/`dofile`) depends on
+[Lua-CSharp][Lua-CSharp], referenced as a NuGet package
+(`LuaCSharp` in `bridge.interp/bridge.interp.csproj`). The first `dotnet build`
+of the bridge — run automatically by the driver and by `regress.sh` — restores
+it from nuget.org and caches it; no submodule, clone, or DLL placement is
+required (just network access on that first build). To pin a different version,
+edit the `<PackageReference>` version there.
+
 ## Usage
 
 ```sh
